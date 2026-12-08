@@ -56,7 +56,7 @@ m = re.search(r'dist_jar\("libwebrtc"\) \{.*?deps = \[(.*?)\]', s, re.S)
 deps = [d.strip() for d in m.group(1).split(',') if d.strip()]
 old = 'java_targets = [ ":libjingle_peerconnection_metrics_default_java" ]'
 assert old in s, "java_targets line not found; check sdk/android/BUILD.gn"
-s = s.replace(old, 'java_targets = [ ' + ', '.join(deps) + ' ]')
+s = s.replace(old, 'java_targets = [ ' + ', '.join(deps) + ' ]\n    # Java classes whose native side is not linked (e.g. the AV1 encoder in an\n    # audio-only build) get stubs that throw if called, instead of failing the build.\n    add_stubs_for_missing_jni = true')
 open(p, 'w').write(s)
 print('JNI registration now covers', len(deps), 'Java targets')
 PY
