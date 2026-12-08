@@ -1,0 +1,132 @@
+name: iOS WebRTC
+
+# Builds WebRTC.xcframework (device arm64, simulator arm64 + x86_64) from a
+# WebRTC branch-head and publishes it as a release for Swift Package Manager.
+on:
+  workflow_dispatch:
+    inputs:
+      webrtc_branch:
+        description: "WebRTC branch-head number (Chrome stable's webrtc_branch)"
+        required: true
+        default: "8154"
+      milestone:
+        description: "Chrome milestone, for the release name"
+        required: true
+        default: "159"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-${{ inputs.webrtc_branch }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 350
+    env:
+      BRANCH: ${{ inputs.webrtc_branch }}
+      TAG: ios-m${{ inputs.milestone }}-${{ inputs.webrtc_branch }}
+      DEPOT_TOOLS_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Free disk space
+        run: |
+          df -h /
+          # Keep only the default Xcode; drop other Xcodes, simulators we
+          # don't use, Android SDK, .NET, Haskell and caches.
+          DEFAULT_XCODE="$(xcode-select -p | sed 's#/Contents/Developer##')"
+          echo "Using $DEFAULT_XCODE"
+          for x in /Applications/Xcode*.app; do
+            [ "$x" != "$DEFAULT_XCODE" ] && sudo rm -rf "$x" || true
+          done
+          sudo rm -rf ~/Library/Android /usr/local/share/dotnet ~/.dotnet ~/.ghcup \
+            /usr/local/lib/node_modules ~/Library/Caches/* || true
+          xcrun simctl delete unavailable || true
+          df -h /
+
+      - name: Get depot_tools
+        run: |
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$HOME/depot_tools"
+          echo "$HOME/depot_tools" >> "$GITHUB_PATH"
+
+      - name: Get WebRTC source (branch-heads/${{ inputs.webrtc_branch }}, no history)
+        run: |
+          gclient --version
+          mkdir -p "$HOME/webrtc" && cd "$HOME/webrtc"
+          cat > .gclient <<EOF
+          solutions = [{
+            "name": "src",
+            "url": "https://webrtc.googlesource.com/src.git@refs/branch-heads/${BRANCH}",
+            "deps_file": "DEPS",
+            "managed": False,
+            "custom_deps": {},
+          }]
+          target_os = ["ios", "mac"]
+          EOF
+          gclient sync --no-history --shallow -D --force --reset
+          cd src && git log -1 --format='%H %cI %s'
+          df -h /
+
+      - name: Build WebRTC.xcframework
+        run: |
+          cd "$HOME/webrtc/src"
+          python3 tools_webrtc/ios/build_ios_libs.py \
+            --build_config release \
+            --arch device:arm64 simulator:arm64 simulator:x64 \
+            --deployment-target 16.0 \
+            --output-dir "$HOME/webrtc/src/out_ios_libs" \
+            --extra-gn-args rtc_include_tests=false rtc_build_examples=false rtc_build_tools=false \
+              rtc_use_h264=false proprietary_codecs=false rtc_enable_protobuf=false
+          df -h /
+
+      - name: Package (framework zip without debug symbols, separate dSYMs zip)
+        run: |
+          set -euo pipefail
+          OUT="$HOME/webrtc/src/out_ios_libs"
+          PKG="$RUNNER_TEMP/pkg"; mkdir -p "$PKG/dsyms"
+          cp -R "$OUT/WebRTC.xcframework" "$PKG/"
+          # Move each slice's dSYMs out, and drop their entries from Info.plist.
+          for d in "$PKG"/WebRTC.xcframework/*/dSYMs; do
+            [ -d "$d" ] || continue
+            slice="$(basename "$(dirname "$d")")"
+            mkdir -p "$PKG/dsyms/$slice" && mv "$d"/* "$PKG/dsyms/$slice/" && rmdir "$d"
+          done
+          python3 - "$PKG/WebRTC.xcframework/Info.plist" <<'EOF'
+          import plistlib, sys
+          p = sys.argv[1]
+          d = plistlib.load(open(p, 'rb'))
+          for lib in d.get('AvailableLibraries', []):
+              lib.pop('DebugSymbolsPath', None)
+          plistlib.dump(d, open(p, 'wb'))
+          EOF
+          cd "$PKG"
+          ditto -c -k --sequesterRsrc --keepParent WebRTC.xcframework WebRTC.xcframework.zip
+          (cd dsyms && ditto -c -k --sequesterRsrc . ../WebRTC.dSYMs.zip)
+          shasum -a 256 WebRTC.xcframework.zip WebRTC.dSYMs.zip > SHA256SUMS.txt
+          cp "$OUT/WebRTC.xcframework/LICENSE.md" THIRD_PARTY_LICENSES.md 2>/dev/null \
+            || find "$OUT" -name 'LICENSE.md' -maxdepth 3 -exec cp {} THIRD_PARTY_LICENSES.md \; -quit
+          SRC="$HOME/webrtc/src"
+          {
+            echo "WebRTC branch: branch-heads/$BRANCH"
+            echo "Commit: $(git -C "$SRC" rev-parse HEAD)"
+            echo "Commit date: $(git -C "$SRC" log -1 --format=%cI)"
+            echo "Archs: device:arm64 simulator:arm64 simulator:x64"
+            echo "iOS minimum: 16.0"
+            echo "GN args: release, enable_dsyms=true, enable_stripping=true, rtc_include_tests=false rtc_build_examples=false rtc_build_tools=false rtc_use_h264=false proprietary_codecs=false rtc_enable_protobuf=false"
+            echo "Built: $(date -u +%FT%TZ) on GitHub Actions macos-26 ($(sw_vers -productVersion), $(xcodebuild -version | head -1))"
+            echo "SPM checksum (WebRTC.xcframework.zip): $(swift package compute-checksum WebRTC.xcframework.zip 2>/dev/null || shasum -a 256 WebRTC.xcframework.zip | cut -d" " -f1)"
+          } > BUILD-INFO.txt
+          cat BUILD-INFO.txt; ls -la
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP/pkg"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "iOS libwebrtc M${{ inputs.milestone }} (branch-heads/$BRANCH)" \
+            --notes-file BUILD-INFO.txt \
+            WebRTC.xcframework.zip WebRTC.dSYMs.zip SHA256SUMS.txt BUILD-INFO.txt THIRD_PARTY_LICENSES.md
